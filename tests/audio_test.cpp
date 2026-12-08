@@ -32,6 +32,48 @@ void test_formats() {
     near(mono[1], 0.5);
 }
 
+void test_microphone() {
+    // A two-channel interface can supply one voice with opposite polarity on the inputs.
+    const float opposing[] = {0.4f, -0.4f, -0.3f, 0.3f};
+    auto bytes = reinterpret_cast<const uint8_t*>(opposing);
+    auto mic = mono_frames(bytes, 2, 2, Encoding::float32, true);
+    near(mic[0], 0.4);
+    near(mic[1], -0.3);
+    near(mono_frames(bytes, 2, 2, Encoding::float32)[0], 0);
+
+    PacketClock clock;
+    // Nonzero but stale or future device stamps must not discard mic packets from the WAV.
+    const auto start = clock.locate(-1000000, 480, 480, false);
+    assert(start == 0);
+    assert(clock.locate(999999999, 960, 480, true) == 480);
+    assert(clock.locate(980, 1450, 480, true) == 980);
+    assert(clock.locate(980, 1930, 480, true) == 1460); // repeated stamp
+    assert(clock.locate(std::nullopt, 50000, 480, false) == 49520);
+}
+
+void test_live_audio() {
+    LivePipe mic(24000), meeting(48000);
+    std::array<float, 480 * 2> speaker{}, uplink{};
+    for (int i = 0; i < 8; ++i) {
+        mic.push(std::vector<float>(240, 0.4f));
+        meeting.push(std::vector<float>(480, -0.3f));
+        mic.render_stereo(uplink);
+        meeting.render_stereo(speaker);
+    }
+    for (float v : speaker)
+        near(v, -0.3);
+    for (float v : uplink)
+        near(v, 0.4);
+    for (int i = 0; i < 20; ++i)
+        mic.render_stereo(uplink);
+    for (float v : uplink)
+        near(v, 0);
+    mic.push(std::vector<float>(24000, 0.7f));
+    assert(mic.queued() <= 2400);
+    mic.render_stereo(uplink);
+    near(uplink[0], 0.7);
+}
+
 void test_timeline() {
     Track headphones, mic;
     headphones.push(480, 24000, {0, 1}, false);
@@ -100,6 +142,8 @@ void test_wav() {
 
 int main() {
     test_formats();
+    test_microphone();
+    test_live_audio();
     test_timeline();
     test_mix();
     test_wav();

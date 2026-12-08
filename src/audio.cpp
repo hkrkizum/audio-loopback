@@ -45,14 +45,92 @@ float decode(const uint8_t*& data, Encoding encoding) {
 }
 } // namespace
 std::vector<float> mono_frames(const uint8_t* data, size_t frames, unsigned channels,
-                               Encoding encoding) {
+                               Encoding encoding, bool microphone) {
     std::vector<float> output(frames);
+    const bool check_phase = microphone && channels > 1;
+    std::vector<double> energy(check_phase ? channels : 0);
+    const auto* start = data;
+    double mixed_energy = 0;
     for (float& sample : output) {
-        for (unsigned ch = 0; ch < channels; ++ch)
-            sample += decode(data, encoding);
+        for (unsigned ch = 0; ch < channels; ++ch) {
+            const float v = decode(data, encoding);
+            sample += v;
+            if (check_phase)
+                energy[ch] += v * v;
+        }
         sample /= channels;
+        mixed_energy += sample * sample;
+    }
+    if (check_phase) {
+        const auto peak = *std::max_element(energy.begin(), energy.end());
+        if (mixed_energy < peak * 0.0625) {
+            // Severe cancellation or many unused inputs. Prefer the first strong channel
+            // so near-equal opposite-polarity channels do not alternate every packet.
+            const auto ch = std::find_if(energy.begin(), energy.end(),
+                                         [peak](double e) { return e >= peak * 0.8; }) -
+                            energy.begin();
+            const auto stride = (data - start) / frames;
+            data = start + ch * (stride / channels);
+            for (size_t i = 0; i < frames; ++i) {
+                auto* value = data + i * stride;
+                output[i] = decode(value, encoding);
+            }
+        }
     }
     return output;
+}
+
+int64_t PacketClock::locate(std::optional<int64_t> device, int64_t arrival, int64_t duration,
+                            bool continuous) {
+    // The recorder holds back 200 ms. A stale driver stamp would otherwise discard
+    // an entire source; a far-future stamp would leave its packets queued indefinitely.
+    const auto plausible = [&](int64_t t) {
+        return t >= arrival - sample_rate * 3 / 20 && t <= arrival + sample_rate / 100;
+    };
+    int64_t first = arrival - duration;
+    if (device && plausible(*device) && (!last_ || *device > *last_))
+        first = *device;
+    else if (continuous && last_ && plausible(next_))
+        first = next_;
+    last_ = first;
+    next_ = first + duration;
+    return first;
+}
+
+void LivePipe::push(std::span<const float> samples) {
+    const size_t limit = std::max<size_t>(2, rate_ / 10);
+    if (samples.size() > limit)
+        samples = samples.last(limit);
+    const size_t keep = limit - samples.size();
+    while (queue_.size() > keep)
+        queue_.pop_front();
+    queue_.insert(queue_.end(), samples.begin(), samples.end());
+}
+
+void LivePipe::render_stereo(std::span<float> output) {
+    const auto target = std::max<size_t>(2, rate_ / 40);
+    if (queue_.size() >= target)
+        primed_ = true;
+    // Keep the two hardware clocks independent. Correct drift gradually and
+    // bound queued latency if the endpoint stalls.
+    const double error = (double(queue_.size()) - target) / rate_;
+    const double step =
+        (double(rate_) / sample_rate) * (1 + std::clamp(error * 0.1, -0.005, 0.005));
+    for (size_t i = 0; i + 1 < output.size(); i += 2) {
+        float value = 0;
+        if (primed_ && queue_.size() >= 2) {
+            value = std::lerp(queue_[0], queue_[1], static_cast<float>(phase_));
+            phase_ += step;
+            const auto consume = std::min(queue_.size(), static_cast<size_t>(phase_));
+            for (size_t j = 0; j < consume; ++j)
+                queue_.pop_front();
+            phase_ -= std::floor(phase_);
+        } else {
+            primed_ = false;
+            phase_ = 0;
+        }
+        output[i] = output[i + 1] = value;
+    }
 }
 
 void Track::push(int64_t first, unsigned rate, std::vector<float> samples, bool continuous) {

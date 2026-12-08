@@ -8,3 +8,8 @@
 #define IDC_PATH 107
 #define IDC_PLAY_LEVEL 108
 #define IDC_MIC_LEVEL 109
+#define IDC_VIRTUAL 110
+#define IDC_RECEIVE 111
+#define IDC_SEND 112
+#define IDC_ROUTE 113
+#define IDC_MIC_INFO 114

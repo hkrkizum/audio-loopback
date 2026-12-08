@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <share.h>
 #include <sys/stat.h>
@@ -97,15 +98,22 @@ int64_t now_ticks() {
 }
 int64_t to_frames(int64_t ticks) { return std::llround(ticks * (audio::sample_rate / 10000000.0)); }
 
+ComPtr<IAudioClient> open_client(IMMDeviceEnumerator* devices, const std::wstring& id) {
+    ComPtr<IMMDevice> device;
+    check(devices->GetDevice(id.c_str(), device.GetAddressOf()),
+          L"選択したデバイスが見つかりません");
+    ComPtr<IAudioClient> client;
+    check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                           reinterpret_cast<void**>(client.GetAddressOf())),
+          L"音声デバイスを開けません");
+    return client;
+}
+
+enum class Source { loopback, cable, microphone };
 class Capture {
   public:
-    Capture(IMMDeviceEnumerator* devices, const std::wstring& id, bool playback) {
-        ComPtr<IMMDevice> device;
-        check(devices->GetDevice(id.c_str(), device.GetAddressOf()),
-              L"選択したデバイスが見つかりません");
-        check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                               reinterpret_cast<void**>(client_.GetAddressOf())),
-              L"音声デバイスを開けません");
+    Capture(IMMDeviceEnumerator* devices, const std::wstring& id, Source source)
+        : client_(open_client(devices, id)), source_(source) {
         WAVEFORMATEX* format = nullptr;
         check(client_->GetMixFormat(&format), L"音声形式を取得できません");
         std::unique_ptr<WAVEFORMATEX, TaskFree> owner(format);
@@ -114,17 +122,23 @@ class Capture {
         channels_ = format->nChannels;
         // Use each endpoint's native mix format. Never modify an endpoint or a session volume.
         check(client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                  playback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0, 1000000, 0, format,
-                                  nullptr),
-              playback ? L"再生音を共有モードで開けません"
-                       : L"マイクを共有モードで開けません。マイクのアクセス許可を確認してください");
+                                  source == Source::loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0,
+                                  1000000, 0, format, nullptr),
+              source != Source::microphone
+                  ? L"受信音声を共有モードで開けません"
+                  : L"マイクを共有モードで開けません。マイクのアクセス許可を確認してください");
         check(client_->GetService(IID_PPV_ARGS(reader_.GetAddressOf())),
               L"録音入力を取得できません");
     }
     void start() { check(client_->Start(), L"音声入力を開始できません"); }
     void stop() { check(client_->Stop(), L"音声入力を停止できません"); }
 
-    void drain(int64_t origin, audio::Track& track) {
+    unsigned rate() const { return rate_; }
+    unsigned meter = 0;
+    bool packets = false, signal = false;
+    template <class Consumer> void drain(int64_t origin, Consumer&& consume) {
+        meter = meter * 95 / 100;
+
         for (;;) {
             UINT32 available = 0;
             check(reader_->GetNextPacketSize(&available), L"録音デバイスとの接続が切れました");
@@ -140,19 +154,25 @@ class Capture {
             check(hr, L"音声データを取得できません");
             const bool continuous =
                 next_position_ == position && !(flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY);
-            const auto duration = std::llround(frames * 10000000.0 / rate_);
-            // With an invalid stamp, continue from the previous packet when possible.
-            int64_t timestamp = static_cast<int64_t>(qpc);
-            if ((flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || !qpc) {
-                timestamp = continuous ? next_time_ : now_ticks() - duration;
-            }
+            const auto duration = std::llround(frames * double(audio::sample_rate) / rate_);
+            std::optional<int64_t> first;
+            if (!(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && qpc && qpc <= INT64_MAX)
+                first = to_frames(static_cast<int64_t>(qpc) - origin);
+            const auto timestamp =
+                clock_.locate(first, to_frames(now_ticks() - origin), duration, continuous);
             next_position_ = position + frames;
-            next_time_ = timestamp + duration;
             auto samples = flags & AUDCLNT_BUFFERFLAGS_SILENT
                                ? std::vector<float>(frames)
-                               : audio::mono_frames(data, frames, channels_, encoding_);
+                               : audio::mono_frames(data, frames, channels_, encoding_,
+                                                    source_ == Source::microphone);
             check(reader_->ReleaseBuffer(frames), L"録音バッファを解放できません");
-            track.push(to_frames(timestamp - origin), rate_, std::move(samples), continuous);
+            float peak = 0;
+            for (float v : samples)
+                peak = std::max(peak, std::abs(v));
+            packets = true;
+            signal |= peak > 1.0f / 32768;
+            meter = std::max(meter, static_cast<unsigned>(100 * std::sqrt(peak)));
+            consume(timestamp, rate_, std::move(samples), continuous);
         }
     }
 
@@ -162,8 +182,77 @@ class Capture {
     audio::Encoding encoding_{};
     unsigned rate_{}, channels_{};
     std::optional<UINT64> next_position_;
-    int64_t next_time_{};
+    audio::PacketClock clock_;
+    Source source_;
 };
+
+// Each render stream has its own queue and clock. The shared Windows audio engine
+// converts this client format to the destination's mix format when needed.
+class Render {
+  public:
+    Render(IMMDeviceEnumerator* devices, const std::wstring& id)
+        : client_(open_client(devices, id)) {
+        WAVEFORMATEX stereo{
+            WAVE_FORMAT_IEEE_FLOAT, 2, audio::sample_rate, audio::sample_rate * 8, 8, 32, 0};
+        check(client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                  AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                      AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                  400000, 0, &stereo, nullptr),
+              L"転送先に音声を出力できません。選択した再生デバイスを確認してください");
+        check(client_->GetBufferSize(&capacity_), L"出力バッファを確認できません");
+        check(client_->GetService(IID_PPV_ARGS(writer_.GetAddressOf())),
+              L"出力ストリームを開けません");
+    }
+    void start() { check(client_->Start(), L"音声転送を開始できません"); }
+    void write(audio::LivePipe& source) {
+        UINT32 padding = 0;
+        check(client_->GetCurrentPadding(&padding), L"転送先との接続が切れました");
+        const UINT32 target = std::min<UINT32>(capacity_, audio::sample_rate * 3 / 100);
+        if (padding >= target)
+            return;
+        const auto frames = target - padding;
+        BYTE* out = nullptr;
+        check(writer_->GetBuffer(frames, &out), L"出力バッファを取得できません");
+        source.render_stereo({reinterpret_cast<float*>(out), 2u * frames});
+        check(writer_->ReleaseBuffer(frames, 0), L"音声を転送できません");
+    }
+
+  private:
+    ComPtr<IAudioClient> client_;
+    ComPtr<IAudioRenderClient> writer_;
+    UINT32 capacity_{};
+};
+
+void meters(Recording& state, const Capture& playback, const Capture& mic) {
+    state.playback_level = playback.meter;
+    state.mic_level = mic.meter;
+    state.mic_packets = mic.packets;
+    state.mic_signal = mic.signal;
+}
+
+void route(Recording& state) {
+    auto devices = enumerator();
+    Capture meeting(devices.Get(), state.virtual_receive, Source::cable);
+    Capture mic(devices.Get(), state.microphone, Source::microphone);
+    Render headphones(devices.Get(), state.playback), uplink(devices.Get(), state.virtual_send);
+    audio::LivePipe to_headphones(meeting.rate()), to_meet(mic.rate());
+    const auto origin = now_ticks();
+    meeting.start();
+    mic.start();
+    headphones.start();
+    uplink.start();
+    state.started = true;
+    while (WaitForSingleObject(state.stop, 5) == WAIT_TIMEOUT) {
+        auto transfer = [&](Capture& source, audio::LivePipe& pipe, Render& destination) {
+            source.drain(origin,
+                         [&](int64_t, unsigned, const auto& samples, bool) { pipe.push(samples); });
+            destination.write(pipe);
+        };
+        transfer(meeting, to_headphones, headphones);
+        transfer(mic, to_meet, uplink);
+        meters(state, meeting, mic);
+    }
+}
 
 using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
 File open_wav(const std::wstring& path) {
@@ -183,8 +272,10 @@ File open_wav(const std::wstring& path) {
 
 void record(Recording& state) {
     auto devices = enumerator();
-    Capture playback(devices.Get(), state.playback, true),
-        mic(devices.Get(), state.microphone, false);
+    const bool direct = state.virtual_receive.empty();
+    Capture playback(devices.Get(), direct ? state.playback : state.virtual_receive,
+                     direct ? Source::loopback : Source::cable);
+    Capture mic(devices.Get(), state.microphone, Source::microphone);
     audio::Track playback_track, mic_track;
     audio::Mixer mixer;
     const auto origin = now_ticks();
@@ -195,43 +286,45 @@ void record(Recording& state) {
     state.started = true;
     int64_t cursor = 0, checkpoint = 0;
     auto write_until = [&](int64_t end) {
-        float peak_playback = 0, peak_mic = 0;
+        bool mic_in_block = false;
         std::array<int16_t, 1024> block;
         while (cursor < end) {
             const auto count = std::min<int64_t>(block.size(), end - cursor);
             for (int64_t i = 0; i < count; ++i, ++cursor) {
                 const auto a = playback_track.sample(cursor), b = mic_track.sample(cursor);
-                peak_playback = std::max(peak_playback, std::abs(a));
-                peak_mic = std::max(peak_mic, std::abs(b));
+                mic_in_block |= std::abs(b) > 1.0f / 32768;
                 block[i] = mixer.mix(a, b);
             }
             wav.write(block.data(), count);
         }
-        auto update_meter = [](auto& meter, float peak) {
-            // Perceptual scale; decay after the GUI has time to display a short peak.
-            const unsigned level = static_cast<unsigned>(100 * std::sqrt(peak));
-            meter = std::max(level, meter.load() * 95 / 100);
-        };
-        update_meter(state.playback_level, peak_playback);
-        update_meter(state.mic_level, peak_mic);
+        if (mic_in_block)
+            state.mic_in_wav = true;
         state.seconds = static_cast<unsigned>(cursor / audio::sample_rate);
         if (cursor - checkpoint >= 5 * audio::sample_rate) {
             wav.checkpoint();
             checkpoint = cursor;
         }
     };
+    auto collect = [&] {
+        auto read = [&](Capture& source, audio::Track& track) {
+            source.drain(origin, [&](int64_t first, unsigned rate, auto samples, bool continuous) {
+                track.push(first, rate, std::move(samples), continuous);
+            });
+        };
+        read(playback, playback_track);
+        read(mic, mic_track);
+        meters(state, playback, mic);
+    };
     try {
         while (WaitForSingleObject(state.stop, 10) == WAIT_TIMEOUT) {
-            playback.drain(origin, playback_track);
-            mic.drain(origin, mic_track);
+            collect();
             // Wait for both device buffers, including the timestamp of the next packet.
             write_until(to_frames(now_ticks() - origin) - audio::sample_rate / 5);
         }
         const auto end = to_frames(now_ticks() - origin);
         playback.stop();
         mic.stop();
-        playback.drain(origin, playback_track);
-        mic.drain(origin, mic_track);
+        collect();
         write_until(end);
     } catch (...) {
         wav.checkpoint();
@@ -259,17 +352,22 @@ Devices list_devices(bool playback) {
         ComPtr<IMMDevice> device;
         check(collection->Item(i, device.GetAddressOf()), L"デバイス情報を取得できません");
         const auto id = endpoint_id(device.Get());
-        std::wstring name = id;
+        std::wstring name = id, adapter;
         ComPtr<IPropertyStore> properties;
-        PROPVARIANT value{};
-        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.GetAddressOf())) &&
-            SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &value)) &&
-            value.vt == VT_LPWSTR)
-            name = value.pwszVal;
-        PropVariantClear(&value);
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.GetAddressOf()))) {
+            auto property = [&](const PROPERTYKEY& key, std::wstring& text) {
+                PROPVARIANT value{};
+                if (SUCCEEDED(properties->GetValue(key, &value)) && value.vt == VT_LPWSTR &&
+                    value.pwszVal)
+                    text = value.pwszVal;
+                PropVariantClear(&value);
+            };
+            property(PKEY_Device_FriendlyName, name);
+            property(PKEY_DeviceInterface_FriendlyName, adapter);
+        }
         if (id == preferred)
             result.selected = result.items.size();
-        result.items.push_back({id, name});
+        result.items.push_back({id, name, adapter});
     }
     return result;
 }
@@ -284,12 +382,19 @@ std::wstring error_text(const std::exception& error) {
     return text;
 }
 
-unsigned __stdcall record_thread(void* data) {
+void Recording::reset() {
+    error.clear();
+    started = mic_packets = mic_signal = mic_in_wav = false;
+    seconds = playback_level = mic_level = 0;
+    ResetEvent(stop);
+}
+
+static unsigned run(void* data, void (*work)(Recording&)) {
     auto& state = *static_cast<Recording*>(data);
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     try {
         check(hr, L"録音スレッドを初期化できません");
-        record(state);
+        work(state);
     } catch (const DeviceError& e) {
         state.error = e.message;
     } catch (const std::exception& e) {
@@ -299,3 +404,6 @@ unsigned __stdcall record_thread(void* data) {
         CoUninitialize();
     return 0;
 }
+
+unsigned __stdcall record_thread(void* data) { return run(data, record); }
+unsigned __stdcall route_thread(void* data) { return run(data, route); }
