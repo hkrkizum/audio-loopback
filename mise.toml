@@ -1,0 +1,24 @@
+[tasks.format]
+description = "Check C++ formatting"
+run = "clang-format --dry-run --Werror src/*.cpp src/*.hpp tests/*.cpp"
+
+[tasks.test]
+description = "Run the audio and WAV regression tests on Linux"
+run = """
+mkdir -p build
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc src/audio.cpp src/wav.cpp tests/audio_test.cpp -o build/audio-test
+./build/audio-test
+"""
+
+[tasks.build]
+description = "Cross-compile and check the standalone Windows x64 GUI executable"
+run = """
+mkdir -p build
+x86_64-w64-mingw32-windres --codepage=65001 -I src -O coff src/app.rc build/app.res
+x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -DUNICODE -D_UNICODE -DNOMINMAX -municode -mwindows -static -s src/*.cpp build/app.res -o build/audio-loopback.exe -lcomctl32 -lcomdlg32 -lole32 -luuid -lksuser
+python3 tests/check_pe.py build/audio-loopback.exe
+"""
+
+[tasks.QA]
+description = "Run the same formatting, regression and Windows packaging checks locally and in CI"
+depends = ["format", "test", "build"]

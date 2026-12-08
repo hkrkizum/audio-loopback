@@ -1,0 +1,26 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "resource.h"
+LANGUAGE LANG_JAPANESE, SUBLANG_DEFAULT
+1 RT_MANIFEST "app.manifest"
+
+IDD_MAIN DIALOGEX 0, 0, 342, 224
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "会議録音"
+FONT 9, "Yu Gothic UI", 400, 0, 128
+BEGIN
+    LTEXT           "会議アプリと同じイヤホンとマイクを選んでください。", -1, 12, 11, 318, 13
+    LTEXT           "再生音（イヤホン）(&P)", -1, 12, 34, 150, 12
+    COMBOBOX        IDC_PLAYBACK, 12, 48, 239, 95, CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "", IDC_PLAY_LEVEL, "msctls_progress32", WS_BORDER, 260, 51, 70, 9
+    LTEXT           "マイク入力(&M)", -1, 12, 72, 150, 12
+    COMBOBOX        IDC_MICROPHONE, 12, 86, 239, 95, CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "", IDC_MIC_LEVEL, "msctls_progress32", WS_BORDER, 260, 89, 70, 9
+    PUSHBUTTON      "一覧を更新(&R)", IDC_REFRESH, 12, 110, 72, 17
+    CONTROL         "", -1, "Static", SS_ETCHEDHORZ, 12, 139, 318, 1
+    LTEXT           "録音したファイル", -1, 12, 148, 120, 12
+    EDITTEXT        IDC_PATH, 12, 162, 318, 16, ES_AUTOHSCROLL | ES_READONLY
+    LTEXT           "待機中", IDC_STATUS, 12, 195, 123, 15
+    RTEXT           "00:00:00", IDC_TIME, 140, 195, 75, 15
+    DEFPUSHBUTTON   "録音を開始(&S)…", IDC_TOGGLE, 227, 188, 103, 25
+END

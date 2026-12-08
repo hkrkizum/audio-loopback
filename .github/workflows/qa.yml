@@ -1,0 +1,47 @@
+name: QA
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: cachix/install-nix-action@4e002c8ec80594ecd40e759629461e26c8abed15 # v31.9.0
+      - name: Run locked development checks
+        env:
+          MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+        run: nix develop --no-update-lock-file -c mise run QA
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: audio-loopback-windows-x64
+          path: build/audio-loopback.exe
+          if-no-files-found: error
+
+  windows:
+    needs: linux
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: audio-loopback-windows-x64
+      - name: Open and close the native recording dialog
+        shell: pwsh
+        run: |
+          $app = Start-Process .\audio-loopback.exe -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 100; $i++) {
+              Start-Sleep -Milliseconds 100
+              $app.Refresh()
+              if ($app.HasExited) { throw 'The app exited during startup' }
+              if ($app.MainWindowTitle -eq '会議録音') { $ready = $true; break }
+            }
+            if (!$ready) { throw 'The recording window did not open' }
+            if (!$app.CloseMainWindow() -or !$app.WaitForExit(10000) -or $app.ExitCode -ne 0) {
+              throw 'The recording window did not close cleanly'
+            }
+          } finally {
+            if (!$app.HasExited) { $app.Kill() }
+          }

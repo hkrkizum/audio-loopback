@@ -1,0 +1,10 @@
+#define IDD_MAIN 100
+#define IDC_PLAYBACK 101
+#define IDC_MICROPHONE 102
+#define IDC_REFRESH 103
+#define IDC_TOGGLE 104
+#define IDC_STATUS 105
+#define IDC_TIME 106
+#define IDC_PATH 107
+#define IDC_PLAY_LEVEL 108
+#define IDC_MIC_LEVEL 109
