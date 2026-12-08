@@ -1,5 +1,6 @@
 #include "capture.hpp"
 #include "resource.h"
+#include "tray.hpp"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <process.h>
@@ -13,13 +14,34 @@
 namespace {
 struct App {
     Recording recording, routing;
+    TrayIcon tray;
+    UINT taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     Devices playback, mic;
     HANDLE worker = nullptr, router = nullptr;
     bool closing = false, stopping = false, route_stopping = false;
 };
 
 void status(HWND window, const wchar_t* text) { SetDlgItemTextW(window, IDC_STATUS, text); }
+const wchar_t* tray_tip(const App& app) {
+    if (app.stopping)
+        return L"会議録音 — 保存中";
+    if (app.worker)
+        return app.recording.started ? L"会議録音 — 録音中" : L"会議録音 — 録音の準備中";
+    if (app.router)
+        return L"会議録音 — 通話経路を転送中";
+    return L"会議録音 — 待機中";
+}
+void restore(HWND window, App& app) {
+    ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(window);
+    app.tray.remove();
+}
 void alert(HWND window, const std::wstring& text) {
+    if (window) {
+        auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, DWLP_USER));
+        if (app && app->tray.present())
+            restore(window, *app);
+    }
     MessageBoxW(window, text.c_str(), L"会議録音", MB_OK | MB_ICONWARNING);
 }
 bool virtual_mode(HWND window) { return IsDlgButtonChecked(window, IDC_VIRTUAL) == BST_CHECKED; }
@@ -184,6 +206,21 @@ void stop_route(HWND window, App& app) {
     configure(window, app);
 }
 
+void exit_app(HWND window, App& app) {
+    if (app.closing)
+        return;
+    app.closing = true;
+    if (!app.worker && !app.router) {
+        EndDialog(window, IDOK);
+        return;
+    }
+    restore(window, app);
+    if (app.worker)
+        stop(window, app);
+    if (app.router)
+        stop_route(window, app);
+}
+
 void tick(HWND window, App& app) {
     if (!app.worker && !app.router)
         return;
@@ -265,7 +302,23 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     if (!app)
         return FALSE;
     try {
+        if (app->taskbar_created && message == app->taskbar_created && app->tray.present()) {
+            app->tray.remove();
+            if (!app->tray.add(window, tray_tip(*app)))
+                restore(window, *app);
+            return TRUE;
+        }
         switch (message) {
+        case TrayIcon::callback:
+            switch (app->tray.command(wparam, lparam, app->worker != nullptr)) {
+            case ID_TRAY_OPEN:
+                restore(window, *app);
+                break;
+            case IDC_EXIT:
+                exit_app(window, *app);
+                break;
+            }
+            return TRUE;
         case WM_INITDIALOG:
             if (!SetTimer(window, 1, 100, nullptr)) {
                 alert(window, L"録音画面を初期化できません。");
@@ -277,8 +330,11 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return TRUE;
         case WM_TIMER:
             tick(window, *app);
+            app->tray.update_tip(tray_tip(*app));
             return TRUE;
         case WM_COMMAND:
+            if (app->closing)
+                return TRUE;
             switch (LOWORD(wparam)) {
             case IDC_VIRTUAL:
                 configure(window, *app);
@@ -298,6 +354,9 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 else
                     start(window, *app);
                 return TRUE;
+            case IDC_EXIT:
+                exit_app(window, *app);
+                return TRUE;
             case IDCANCEL:
                 SendMessageW(window, WM_CLOSE, 0, 0);
                 return TRUE;
@@ -305,14 +364,15 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 return FALSE;
             }
         case WM_CLOSE:
-            if (app->worker || app->router) {
-                app->closing = true;
-                if (app->worker)
-                    stop(window, *app);
-                if (app->router)
-                    stop_route(window, *app);
-            } else
-                EndDialog(window, IDOK);
+            if (!app->closing) {
+                if (app->tray.add(window, tray_tip(*app)))
+                    ShowWindow(window, SW_HIDE);
+                else
+                    status(window, L"トレイを利用できません");
+            }
+            return TRUE;
+        case WM_DESTROY:
+            app->tray.remove();
             return TRUE;
         }
     } catch (const DeviceError& e) {

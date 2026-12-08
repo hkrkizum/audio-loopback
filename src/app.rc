@@ -27,7 +27,8 @@ BEGIN
     CONTROL         "", -1, "Static", SS_ETCHEDHORZ, 12, 219, 330, 1
     LTEXT           "録音したファイル", -1, 12, 228, 120, 12
     EDITTEXT        IDC_PATH, 12, 242, 330, 16, ES_AUTOHSCROLL | ES_READONLY
-    LTEXT           "待機中", IDC_STATUS, 12, 277, 143, 18
-    RTEXT           "00:00:00", IDC_TIME, 158, 277, 67, 15
-    DEFPUSHBUTTON   "録音を開始(&S)…", IDC_TOGGLE, 239, 270, 103, 25
+    LTEXT           "待機中", IDC_STATUS, 12, 277, 94, 18
+    RTEXT           "00:00:00", IDC_TIME, 110, 277, 62, 15
+    DEFPUSHBUTTON   "録音を開始(&S)…", IDC_TOGGLE, 182, 270, 99, 25
+    PUSHBUTTON      "終了(&X)", IDC_EXIT, 288, 270, 54, 25
 END

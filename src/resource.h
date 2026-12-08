@@ -13,3 +13,5 @@
 #define IDC_SEND 112
 #define IDC_ROUTE 113
 #define IDC_MIC_INFO 114
+#define IDC_EXIT 115
+#define ID_TRAY_OPEN 116
