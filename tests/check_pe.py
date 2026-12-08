@@ -15,7 +15,7 @@ if not re.search(r"file format (pei|coff)-x86-64\b", headers) or "(Windows GUI)"
 
 system = {
     "advapi32.dll", "comctl32.dll", "comdlg32.dll", "gdi32.dll", "kernel32.dll",
-    "msvcrt.dll", "ole32.dll", "oleaut32.dll", "shell32.dll", "ucrtbase.dll", "user32.dll",
+    "msvcrt.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll", "shell32.dll", "ucrtbase.dll", "user32.dll",
 }
 imports = {name.lower() for name in re.findall(r"DLL Name:\s*(\S+)", headers)}
 extra = {dll for dll in imports - system if not dll.startswith("api-ms-win-")}
